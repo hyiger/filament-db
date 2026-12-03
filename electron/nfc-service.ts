@@ -47,6 +47,11 @@ import {
   type NfcErrorCode,
 } from "../src/lib/nfcErrorClassify";
 import { isLikelyContactlessReader } from "../src/lib/nfcReaderFilter";
+import {
+  NFCV_BLOCK_SIZE,
+  readNfcVImage as assembleNfcVImage,
+  isIncompleteTagRead,
+} from "../src/lib/nfcvImage";
 
 export type { NfcErrorCode };
 /** Re-export the classifier so the existing call-sites in this file
@@ -92,7 +97,7 @@ interface CardReaderStatus {
   state: number;
 }
 
-const BLOCK_SIZE = 4;
+const BLOCK_SIZE = NFCV_BLOCK_SIZE;
 const DEFAULT_BLOCK_COUNT = 80;
 
 // NTAG (NFC-A / ISO 14443 Type 2) read tuning (#864). FF B0 READ BINARY returns
@@ -683,31 +688,26 @@ export class NfcService extends EventEmitter {
 
   // ── High-level operations ───────────────────────────────────────
 
-  /** Assemble the full NFC-V / ISO-15693 (SLIX2) tag image (CC at byte 0). */
+  /**
+   * Assemble the full NFC-V / ISO-15693 (SLIX2) tag image (CC at byte 0).
+   *
+   * GH #1252: the block loop lives in the pure, unit-tested
+   * ../src/lib/nfcvImage.ts. It retries each block, re-reads the whole tag
+   * when a block inside the NDEF message stays unreadable, and THROWS
+   * ("Tag read incomplete: …") rather than return an image whose unread tail
+   * is zeros. The loop that used to live here returned that image, and the
+   * callers below then reported a half-read factory tag as a CBOR error, or
+   * as a blank tag.
+   */
   private async readNfcVImage(protocol: number): Promise<Buffer> {
-    const block0 = await this.readBlock(protocol, 0);
-    const mlen = sanitizeMlen(block0[2]);
-    const numBlocks = Math.min(Math.ceil((mlen * 8) / BLOCK_SIZE), DEFAULT_BLOCK_COUNT);
-
-    const allData = Buffer.alloc(numBlocks * BLOCK_SIZE);
-    block0.copy(allData, 0);
-
-    for (let i = 1; i < numBlocks; i++) {
-      try {
-        const bd = await this.readBlock(protocol, i);
-        bd.copy(allData, i * BLOCK_SIZE);
-      } catch {
-        // Retry once for transient RF errors
-        try {
-          const bd = await this.readBlock(protocol, i);
-          bd.copy(allData, i * BLOCK_SIZE);
-          continue;
-        } catch {
-          break; // Give up — likely past readable memory
-        }
-      }
-    }
-    return allData;
+    const image = await assembleNfcVImage({
+      readBlock: (blockNum) => this.readBlock(protocol, blockNum),
+      // The read extent stays clamped to DEFAULT_BLOCK_COUNT (GH #322).
+      blockCountFor: (block0) =>
+        Math.min(Math.ceil((sanitizeMlen(block0[2]) * 8) / BLOCK_SIZE), DEFAULT_BLOCK_COUNT),
+      log: (message) => console.log(`[NFC] ${message}`),
+    });
+    return Buffer.from(image);
   }
 
   /** SLIX2 read, decoded via the codec registry — so an
@@ -1578,6 +1578,10 @@ export class NfcService extends EventEmitter {
         records = parseNdefRecords(await this.readNfcVImage(protocol), 0);
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
+        // GH #1252: a read that never completed says nothing about what the
+        // tag holds. Its text quotes the reader's own failure, so test for it
+        // before the substring list below can match that quote.
+        if (isIncompleteTagRead(msg)) throw err;
         // Definitive "this isn't an OpenPrintTag" signals from ndef.ts → tell
         // the user to write a filament first. Transient/connection errors
         // bubble up unchanged so a flaky read isn't mislabelled.
