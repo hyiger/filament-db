@@ -37,7 +37,7 @@ pcsc_scan
 When a tag is placed on the reader, the app automatically detects the tag type and reads it:
 
 **OpenPrintTag (NFC-V / ISO 15693)**:
-1. Reads all memory blocks via ISO 15693 Pass Through commands
+1. Reads all memory blocks via ISO 15693 Pass Through commands. A block that does not answer is retried, and if it stays unreadable the whole tag is read again once it has had a moment to settle
 2. Parses the NDEF message (type: `application/vnd.openprinttag`)
 3. Decodes the CBOR payload into filament data
 
@@ -276,6 +276,17 @@ These are mapped to the same data model as OpenPrintTag fields, so the matching,
 - Ensure the tag is centered on the reader and not moving
 - SLIX2 tags have a small antenna -- position matters
 - On macOS, two driver instances claim the ACR1552U but only the ACS `ifd-acsccid` handles ISO 15693; the app tries a SHARED connect on each reader instance and uses whichever works, so a transient failure on one instance is recovered automatically
+
+### "Tag read incomplete: the reader lost the tag at block N"
+
+The reader stopped getting answers from the tag partway through, after three attempts at reading the whole tag. An OpenPrintTag read is about 80 small exchanges, and the read starts as soon as the tag enters the field.
+
+- Put the reader flat on the table and bring the spool to it, tag side down, rather than holding either in your hand
+- Keep the tag centered over the reader's antenna and still for two or three seconds
+- Lift the tag away and place it again to start a new read
+- If the same block number comes up every time on one tag while other tags read fine, please report it with the full message: the block number and the code in parentheses are what we need
+
+Versions up to 1.86.0 had no check for this and showed the half-read tag as `CBOR decode: missing break byte for indefinite map`, `CBOR decode: unexpected end of data`, or an empty tag.
 
 ### Write fails on last block (SW 640F)
 
